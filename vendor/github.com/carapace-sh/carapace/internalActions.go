@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/carapace-sh/carapace/internal/env"
@@ -19,6 +20,10 @@ func actionPath(fileSuffixes []string, dirOnly bool) Action {
 		if len(c.Value) == 2 && util.HasVolumePrefix(c.Value) {
 			// TODO should be fixed in Abs or wherever this is happening
 			return ActionValues(c.Value + "/") // prevent `C:` -> `C:.`
+		}
+
+		if runtime.GOOS != "windows" && strings.HasPrefix(c.Value, "~") && !strings.Contains(c.Value, "/") {
+			return actionUsers() // homedir expansion: complete usernames first
 		}
 
 		abs, err := c.Abs(c.Value)
@@ -82,12 +87,32 @@ func actionPath(fileSuffixes []string, dirOnly bool) Action {
 	})
 }
 
+// actionUsers completes usernames in the form `~user/` (homedir expansion).
+func actionUsers() Action {
+	return ActionCallback(func(c Context) Action {
+		passwd, err := os.ReadFile("/etc/passwd")
+		if err != nil {
+			return ActionMessage(err.Error())
+		}
+
+		vals := make([]string, 0)
+		for line := range strings.SplitSeq(string(passwd), "\n") {
+			if fields := strings.Split(line, ":"); len(fields) == 7 {
+				vals = append(vals, "~"+fields[0]+"/", fields[5])
+			}
+		}
+		return ActionValuesDescribed(vals...)
+	})
+}
+
 func actionFlags(cmd *cobra.Command) Action {
 	return ActionCallback(func(c Context) Action {
 		cmd.InitDefaultHelpFlag()
 		cmd.InitDefaultVersionFlag()
 
 		flagSet := pflagfork.FlagSet{FlagSet: cmd.Flags()}
+		prefix := string(flagSet.Prefix())
+		doublePrefix := prefix + prefix
 		isShorthandSeries := flagSet.IsShorthandSeries(c.Value)
 
 		nospace := make([]rune, 0)
@@ -106,7 +131,7 @@ func actionFlags(cmd *cobra.Command) Action {
 
 			if isShorthandSeries {
 				if f.Shorthand != "" && f.ShorthandDeprecated == "" {
-					for _, shorthand := range c.Value[1:] {
+					for _, shorthand := range strings.TrimPrefix(c.Value, prefix) {
 						if shorthandFlag := cmd.Flags().ShorthandLookup(string(shorthand)); shorthandFlag != nil && shorthandFlag.Value.Type() != "bool" && shorthandFlag.Value.Type() != "count" && shorthandFlag.NoOptDefVal == "" {
 							return // abort shorthand flag series if a previous one is not bool or count and requires an argument (no default value)
 						}
@@ -118,17 +143,17 @@ func actionFlags(cmd *cobra.Command) Action {
 					}
 				}
 			} else {
-				switch f.Mode() {
+				switch f.GetMode() {
 				case pflagfork.NameAsShorthand:
-					batch = append(batch, ActionStyledValuesDescribed("-"+f.Name, f.Usage, f.Style()).Tag("longhand flags").
+					batch = append(batch, ActionStyledValuesDescribed(prefix+f.Name, f.Usage, f.Style()).Tag("longhand flags").
 						UidF(func(s string, uc uid.Context) (*url.URL, error) { return uid.Flag(cmd, f), nil }))
 				case pflagfork.Default:
-					batch = append(batch, ActionStyledValuesDescribed("--"+f.Name, f.Usage, f.Style()).Tag("longhand flags").
+					batch = append(batch, ActionStyledValuesDescribed(doublePrefix+f.Name, f.Usage, f.Style()).Tag("longhand flags").
 						UidF(func(s string, uc uid.Context) (*url.URL, error) { return uid.Flag(cmd, f), nil }))
 				}
 
 				if f.Shorthand != "" && f.ShorthandDeprecated == "" {
-					batch = append(batch, ActionStyledValuesDescribed("-"+f.Shorthand, f.Usage, f.Style()).Tag("shorthand flags").
+					batch = append(batch, ActionStyledValuesDescribed(prefix+f.Shorthand, f.Usage, f.Style()).Tag("shorthand flags").
 						UidF(func(s string, uc uid.Context) (*url.URL, error) { return uid.Flag(cmd, f), nil }))
 				}
 			}

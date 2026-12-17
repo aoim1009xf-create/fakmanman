@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	shlex "github.com/carapace-sh/carapace-shlex"
+	shlex "github.com/carapace-sh/carapace-shlex/v2"
 	"github.com/carapace-sh/carapace/internal/cache"
 	"github.com/carapace-sh/carapace/internal/common"
 	"github.com/carapace-sh/carapace/pkg/cache/key"
@@ -208,7 +208,16 @@ func (a Action) MultiPartsP(delimiter string, pattern string, f func(placeholder
 						return invoked.ToA()
 					}))
 				} else {
-					actions = append(actions, ActionStyledValuesDescribed(key, value.Description, value.Style)) // TODO tag,..
+					actions = append(actions, ActionCallback(func(c Context) Action {
+						return Action{rawValues: []common.RawValue{{
+							Value:       key,
+							Display:     key,
+							Description: value.Description,
+							Style:       value.Style,
+							Tag:         value.Tag,
+							Uid:         value.Uid,
+						}}}
+					}))
 				}
 			}
 
@@ -226,6 +235,17 @@ func (a Action) NoSpace(suffixes ...rune) Action {
 			a.meta.Nospace.Add('*')
 		}
 		a.meta.Nospace.Add(suffixes...)
+		return a
+	})
+}
+
+// NoPrefix prevents common prefix insertion for given prefixes (or all if none are given).
+func (a Action) NoPrefix(prefixes ...rune) Action {
+	return ActionCallback(func(c Context) Action {
+		if len(prefixes) == 0 {
+			a.meta.NoPrefix.Add('*')
+		}
+		a.meta.NoPrefix.Add(prefixes...)
 		return a
 	})
 }
@@ -272,59 +292,78 @@ func (a Action) Shift(n int) Action {
 }
 
 // Split splits `Context.Value` lexicographically and replaces `Context.Args` with the tokens.
-func (a Action) Split() Action {
-	return a.split(false)
+// The optional format is a shlex.Format name ("", "bash", "zsh", ...); omitting it uses the default.
+func (a Action) Split(formats ...shlex.Format) Action {
+	return a.split(false, formats...)
 }
 
 // SplitP is like Split but supports pipelines.
-func (a Action) SplitP() Action {
-	return a.split(true)
+func (a Action) SplitP(formats ...shlex.Format) Action {
+	return a.split(true, formats...)
 }
 
-func (a Action) split(pipelines bool) Action {
+func (a Action) split(pipelines bool, formats ...shlex.Format) Action {
+	if len(formats) > 1 {
+		return ActionMessage("expected at most one format, got %v", len(formats))
+	}
+
+	format := shlex.Default
+	if len(formats) == 1 {
+		format = formats[0]
+	}
+
 	return ActionCallback(func(c Context) Action {
-		tokens, err := shlex.Split(c.Value)
-		if err != nil {
-			return ActionMessage(err.Error())
-		}
+		ctx := shlex.Complete(c.Value, format)
 
 		var context Context
 		if pipelines {
-			tokens = tokens.CurrentPipeline()
-			context = NewContext(tokens.FilterRedirects().Words().Strings()...)
+			context = NewContext(ctx.Words...)
 		} else {
-			context = NewContext(tokens.Words().Strings()...)
+			context = NewContext(ctx.Tokens.Words().Strings()...)
 		}
 
 		originalValue := c.Value
-		prefix := originalValue[:tokens.Words().CurrentToken().Index]
+		runes := []rune(originalValue)
+		prefixOf := func(offset int) string { return string(runes[:offset]) } // Span offsets are rune-based
+		prefix := prefixOf(ctx.Span.Start)
 		c.Args = context.Args
 		c.Parts = []string{}
 		c.Value = context.Value
 
-		if pipelines { // support redirects
-			if len(tokens) > 1 && tokens[len(tokens)-2].WordbreakType.IsRedirect() {
-				LOG.Printf("completing files for redirect arg %#v", tokens.Words().CurrentToken().Value)
-				prefix = originalValue[:tokens.CurrentToken().Index]
-				c.Value = tokens.CurrentToken().Value
-				a = ActionFiles()
-			}
+		if pipelines && ctx.IsRedirect {
+			LOG.Printf("completing files for redirect arg %#v", ctx.CurrentWord)
+			c.Value = ctx.CurrentWord
+			a = ActionFiles()
+		}
+
+		var variable *shlex.Variable
+		if ctx.Variable != nil {
+			variable = ctx.Variable
+			LOG.Printf("completing variable %#v", variable.Name)
+			prefix = prefixOf(variable.Span().Start)
+			c.Value = variable.Name
+			a = ActionCallback(func(c Context) Action {
+				names := make([]string, 0)
+				for _, env := range c.Env {
+					if name := strings.SplitN(env, "=", 2)[0]; strings.HasPrefix(name, variable.Name) {
+						names = append(names, name)
+					}
+				}
+				return ActionValues(names...)
+			})
 		}
 
 		invoked := a.Invoke(c)
 		for index, value := range invoked.action.rawValues {
-			if !invoked.action.meta.Nospace.Matches(value.Value) || strings.Contains(value.Value, " ") { // TODO special characters
-				switch tokens.CurrentToken().State {
-				case shlex.QUOTING_ESCAPING_STATE:
-					invoked.action.rawValues[index].Value = fmt.Sprintf(`"%v"`, strings.ReplaceAll(value.Value, `"`, `\"`))
-				case shlex.QUOTING_STATE:
-					invoked.action.rawValues[index].Value = fmt.Sprintf(`'%v'`, strings.ReplaceAll(value.Value, `'`, `'"'"'`))
-				default:
-					invoked.action.rawValues[index].Value = strings.ReplaceAll(value.Value, ` `, `\ `)
+			if variable != nil {
+				invoked.action.rawValues[index].Value = variable.Insert(value.Value)
+			} else {
+				if !invoked.action.meta.Nospace.Matches(value.Value) || strings.Contains(value.Value, " ") {
+					invoked.action.rawValues[index].Value = ctx.Quote(value.Value)
 				}
-			}
-			if !invoked.action.meta.Nospace.Matches(value.Value) {
-				invoked.action.rawValues[index].Value += " "
+				if !invoked.action.meta.Nospace.Matches(value.Value) {
+					invoked.action.rawValues[index].Value += " "
+				}
 			}
 		}
 		return invoked.Prefix(prefix).ToA().NoSpace()
@@ -374,6 +413,25 @@ func (a Action) StyleR(s *string) Action {
 func (a Action) Suffix(suffix string) Action {
 	return ActionCallback(func(c Context) Action {
 		return a.Invoke(c).Suffix(suffix).ToA()
+	})
+}
+
+// Quote quotes values as double-quoted string literals.
+//
+//	carapace.ActionValues(`say "hi"`).Quote()
+func (a Action) Quote() Action {
+	return ActionCallback(func(c Context) Action {
+		return a.Invoke(c).Quote().ToA()
+	})
+}
+
+// Escape escapes values so they can be embedded in a double-quoted string
+// literal without adding surrounding quotes.
+//
+//	carapace.ActionValues(`say "hi"`).Escape()
+func (a Action) Escape() Action {
+	return ActionCallback(func(c Context) Action {
+		return a.Invoke(c).Escape().ToA()
 	})
 }
 
@@ -485,31 +543,7 @@ func (a Action) UnlessF(condition func(c Context) bool) Action {
 
 // Uid TODO experimental
 func (a Action) Uid(scheme, host string, opts ...string) Action {
-	return ActionCallback(func(c Context) Action {
-		if length := len(opts); length%2 != 0 {
-			return ActionMessage("invalid amount of arguments [Uid]: %v", length)
-		}
-
-		invoked := a.Invoke(c)
-		for index, v := range invoked.action.rawValues {
-			uid := url.URL{
-				Scheme: scheme,
-				Host:   url.PathEscape(host),
-				Path:   uid.PathEscape(v.Value),
-			}
-			if len(opts) > 0 {
-				values := uid.Query()
-				for i := 0; i < len(opts); i += 2 {
-					if opts[i+1] != "" { // implicitly skip empty values
-						values.Set(opts[i], opts[i+1])
-					}
-				}
-				uid.RawQuery = values.Encode()
-			}
-			invoked.action.rawValues[index].Uid = uid.String()
-		}
-		return invoked.ToA()
-	})
+	return a.UidF(uid.UidF(scheme, host, opts...))
 }
 
 // UidF TODO experimental
